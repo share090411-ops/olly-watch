@@ -1,0 +1,58 @@
+# 올리 사이트 멈춤 감시. 한 번 실행이 약 5시간 45분 동안 1분마다 확인하고, 끝나기 직전에 다음 실행을 이어 붙인다.
+# 이어 붙이기가 끊겨도 10분마다 예약 실행이 다시 시작한다(같은 이름 실행은 하나만 돌고 나머지는 대기·취소됨).
+# 끄려면: Actions → watch → ⋯ → Disable workflow
+name: watch
+on:
+  schedule:
+    - cron: "*/10 * * * *"
+  workflow_dispatch:
+concurrency:
+  group: watch
+  cancel-in-progress: false
+permissions:
+  actions: write
+  contents: write
+jobs:
+  watch:
+    runs-on: ubuntu-latest
+    timeout-minutes: 358
+    steps:
+      - name: 공개 저장소인지 확인(비공개면 무료 시간이 줄어드니 돌지 않음)
+        id: vis
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: echo "private=$(gh api repos/${{ github.repository }} --jq .private)" >> "$GITHUB_OUTPUT"
+      - if: steps.vis.outputs.private == 'false'
+        uses: actions/checkout@v4
+      - if: steps.vis.outputs.private == 'false'
+        uses: actions/cache/restore@v4
+        with:
+          path: state.enc
+          key: state-${{ github.run_id }}
+          restore-keys: state-
+      - name: 감시
+        if: steps.vis.outputs.private == 'false'
+        env:
+          WATCH_KEY: ${{ secrets.WATCH_KEY }}
+          RUN_MINUTES: "345"
+        run: python3 watch.py
+      - if: always() && steps.vis.outputs.private == 'false' && hashFiles('state.enc') != ''
+        uses: actions/cache/save@v4
+        with:
+          path: state.enc
+          key: state-${{ github.run_id }}-${{ github.run_attempt }}
+      - name: 다음 실행 이어 붙이기
+        if: success() && steps.vis.outputs.private == 'false'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh workflow run watch.yml --repo ${{ github.repository }} --ref ${{ github.ref_name }}
+      - name: 저장소 활동 유지(공개 저장소는 60일 동안 커밋이 없으면 예약 실행이 꺼짐)
+        if: success() && steps.vis.outputs.private == 'false'
+        run: |
+          last=$(git log -1 --format=%ct)
+          if [ $(( $(date +%s) - last )) -gt $(( 30 * 86400 )) ]; then
+            date -u +%FT%TZ > keepalive.txt
+            git config user.name "github-actions[bot]"
+            git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+            git add keepalive.txt && git commit -qm "활동 유지" && git push -q
+          fi
